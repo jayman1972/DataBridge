@@ -6,18 +6,29 @@ intended to be called by the authenticated Fund Admin Edge Function. A request
 body contains `as_of` (the week-ending Friday, `YYYY-MM-DD`) and optionally
 `save_to_disk: true`. A Friday holiday resolves to that week's last exact
 Diamond NAV strike; a separate month-end strike does not make an extra report.
-Without the save flag, the response is the PDF. With it, the PDF is saved to
+Without the save flag, the default response is the PDF. `response_format: "json"`
+returns `pdf_base64`, the position date, filename, and a separate `warnings`
+list for the on-screen missing-data dialog. With the save flag, the PDF is saved to
 `\\ehp04\workgroups\James Park\EHP Funds\Risk\Reports - Internal` (override
 with `SOAR_RISK_REPORTS_DIR`) and the response confirms the filename. Existing
 reports are never replaced silently.
 
 The bridge process starts a weekly worker at launch. Starting Monday at 10:00
 Toronto time, it checks every five minutes for the preceding week's report
-and continues through Friday if a required source is late. It does nothing on
+and continues through Friday if generation or saving fails. It does nothing on
 weekends. It can run only while the signed-in DataBridge tray process and its
 Diamond, PSC, Bloomberg, Supabase, and network-share connections are available.
-If a report fails, no partial PDF is saved; the first occurrence of each
-distinct failure is logged. The next week's worker targets the new Friday.
+Missing short-interest snapshot fields use the latest valid Bloomberg
+observation on or before the position date, searching up to one year back.
+Volume averages use the most recent 20 positive, valid observations within
+45 calendar days. Carry-forwards and their dates are disclosed only in the
+dialog/log, not in the PDF. No future observations or zero-filled gaps are used.
+When no prior observation is available, affected metrics stay blank and
+dependent calculations are not computed from partial inputs. Available data is
+retained. Warnings are returned to the operator and logged for automatic saves;
+they are never printed in the PDF. Invalid report dates, access failures, print
+overflow, and save failures still return errors. The next week's worker targets
+the new Friday.
 
 To generate a review copy without saving to the official directory:
 
@@ -43,7 +54,8 @@ does not execute the Excel workbook. Its sources and calculation rules are:
 - Model-vs-actual chart: the legacy SOAR TXT through 2026-10-16, the
   user-supplied 2026-10-19 through 2026-10-23 bridge CSV, then the production
   `SOAR Fund (Production Backtest)` reference-portfolio schedule. A missing
-  current model observation prevents report generation.
+  current model observation leaves the affected chart blank and is reported in
+  the on-screen dialog.
 
 The 2026-10-23 report is the audited handoff for the Class B since-inception
 annualized series. Subsequent finalized Diamond valuation-period returns are
@@ -55,11 +67,13 @@ attestation before distribution.
 Diamond can return a later valuation period than the requested Friday or
 delay finalizing it. An unfinalized Friday is treated as a holiday only when
 Bloomberg's nearby TSX closes confirm the Canadian market was shut that day;
-otherwise the worker retries. The report uses Friday's exact NAV strike or
+otherwise the Friday NAV-dependent values stay blank with a missing-data warning.
+The report uses Friday's exact NAV strike or
 the latest exact strike earlier that week when Friday had no strike. When a
 Saturday or Sunday is the calendar month-end, Diamond may label a portfolio
 requested for Friday with that weekend month-end date. The report accepts that
 label only for the immediately preceding Friday and only when every nonzero
 position is priced on the Friday NAV date. A Thursday request, another future
-portfolio date, or stale position prices still fails. Month-end delays should
+portfolio date, or stale position prices leaves the affected position section
+blank with a warning. Month-end delays should
 be monitored in the bridge log.

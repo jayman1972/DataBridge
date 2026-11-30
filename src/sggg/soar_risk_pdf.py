@@ -112,15 +112,23 @@ def _table(
 
 
 def _pct(value: float | None, decimals: int = 1, dash: bool = False) -> str:
-    if value is None or (dash and abs(value) < 0.0000001):
+    if value is None:
+        return ""
+    if dash and abs(value) < 0.0000001:
         return "-"
     return f"{value * 100:.{decimals}f}%"
 
 
 def _weight_pct(value: float | None, decimals: int = 1, dash: bool = False) -> str:
-    if value is None or (dash and abs(value) < 0.0000001):
+    if value is None:
+        return ""
+    if dash and abs(value) < 0.0000001:
         return "-"
     return f"{value * 100:.{decimals}f}"
+
+
+def _number_text(value: float | None, spec: str, prefix: str = "") -> str:
+    return f"{prefix}{value:{spec}}" if value is not None else ""
 
 
 def _date(value: str) -> str:
@@ -133,8 +141,8 @@ def _page_one(pdf: canvas.Canvas, report: dict[str, Any]) -> None:
     labels = (
         ("Position Date", _date(report["position_date"])),
         ("Report Date", _date(report["report_date"])),
-        ("Fund NAV", f"{report['fund_nav']:,.0f}"),
-        ("Class B NAV/Unit", f"CAD {report['class_b_navpu']:.4f}"),
+        ("Fund NAV", _number_text(report["fund_nav"], ",.0f")),
+        ("Class B NAV/Unit", _number_text(report["class_b_navpu"], ".4f", "CAD ")),
     )
     for index, (label, value) in enumerate(labels):
         top = 63 + index * 12
@@ -215,8 +223,8 @@ def _liquidity_table(pdf: canvas.Canvas, top: float, data: dict[str, Any]) -> No
         row = data[side]
         values.extend(
             [
-                str(row["names"]) if row["names"] else "-",
-                str(row["liquid"]) if row["names"] else "-",
+                str(row["names"]) if row["names"] else ("" if row["names"] is None else "-"),
+                _number_text(row["liquid"], ".0f") if row["names"] else ("" if row["names"] is None else "-"),
                 _pct(row["pct_names"], decimals=0),
                 _pct(row["pct_notional"], decimals=0),
             ]
@@ -236,8 +244,8 @@ def _page_two(pdf: canvas.Canvas, report: dict[str, Any]) -> None:
     beta_rows = [
         ["Long", "Short", "Long", "Short", "Net"],
         [
-            f"{beta['long']:.2f}" if beta["long"] is not None else "-",
-            f"{beta['short']:.2f}" if beta["short"] is not None else "-",
+            _number_text(beta["long"], ".2f"),
+            _number_text(beta["short"], ".2f"),
             _weight_pct(beta["adjusted_long"]),
             _weight_pct(beta["adjusted_short"], dash=True),
             _weight_pct(beta["adjusted_net"]),
@@ -257,11 +265,11 @@ def _page_two(pdf: canvas.Canvas, report: dict[str, Any]) -> None:
     left = [["Symbol", "Weight", "SI Days to Trade"]]
     right = [["Symbol", "Weight", "SI % of Float"]]
     left.extend(
-        [row["symbol"], _pct(row["weight"]), f"{row['short_interest_days']:.1f}"]
+        [row["symbol"], _pct(row["weight"]), _number_text(row["short_interest_days"], ".1f")]
         for row in report["short_interest"]
     )
     right.extend(
-        [row["symbol"], _pct(row["weight"]), f"{row['short_interest_float']:.1f}"]
+        [row["symbol"], _pct(row["weight"]), _number_text(row["short_interest_float"], ".1f")]
         for row in report["short_interest_float"]
     )
     left.extend([["", "", ""] for _ in range(5 - len(left) + 1)])
@@ -277,13 +285,16 @@ def _chart(pdf: canvas.Canvas, chart: dict[str, Any]) -> None:
     model = [(date.fromisoformat(day), float(value)) for day, value in chart["model_growth"]]
     slippage = [(date.fromisoformat(day), float(value)) for day, value in chart["slippage"]]
     all_growth = [value for _, value in actual + model]
+    _text(pdf, 306, 326, "The SOAR Fund Model vs Actual", size=11, color=colors.HexColor("#636363"), align="center")
+    if not all_growth:
+        return
     minimum = min(90.0, math.floor(min(all_growth) / 10) * 10)
     maximum = max(210.0, math.ceil(max(all_growth) / 10) * 10)
     slips = [value for _, value in slippage] or [0.0]
     slip_min = min(-5.0, math.floor(min(slips) / 5) * 5)
     slip_max = max(40.0, math.ceil(max(slips) / 5) * 5)
-    first = min(actual[0][0], model[0][0])
-    last = max(actual[-1][0], model[-1][0])
+    first = min(day for day, _ in actual + model)
+    last = max(day for day, _ in actual + model)
     span = max(1, (last - first).days)
 
     def xpos(day: date) -> float:
@@ -295,7 +306,6 @@ def _chart(pdf: canvas.Canvas, chart: dict[str, Any]) -> None:
     def slip_y(value: float) -> float:
         return PAGE_HEIGHT - top - height + height * (value - slip_min) / (slip_max - slip_min)
 
-    _text(pdf, 306, 326, "The SOAR Fund Model vs Actual", size=11, color=colors.HexColor("#636363"), align="center")
     for tick in range(int(minimum), int(maximum) + 1, 20):
         y = growth_y(tick)
         pdf.setStrokeColor(colors.HexColor("#D8D8D8"))
@@ -314,6 +324,8 @@ def _chart(pdf: canvas.Canvas, chart: dict[str, Any]) -> None:
         pdf.rect(x, min(zero_y, slip_y(value)), bar_width, abs(slip_y(value) - zero_y), stroke=0, fill=1)
 
     def draw_curve(rows: list[tuple[date, float]], color: colors.Color) -> None:
+        if not rows:
+            return
         pdf.setStrokeColor(color)
         pdf.setLineWidth(1.65)
         path = pdf.beginPath()
@@ -387,7 +399,7 @@ def _page_three(pdf: canvas.Canvas, report: dict[str, Any]) -> None:
 
 
 def build_soar_risk_pdf(report: dict[str, Any]) -> bytes:
-    """Render the complete report. Missing metrics are rejected by collection."""
+    """Render available metrics with blank cells; operator warnings stay outside the PDF."""
     _register_fonts()
     if len(report["holdings"]) > 10 or len(report["trades"]) > 22:
         raise ValueError("SOAR report data would overflow the reference print area")

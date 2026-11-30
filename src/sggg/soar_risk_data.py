@@ -8,6 +8,7 @@ reference-portfolio schedule.  Excel is not read or executed at runtime.
 from __future__ import annotations
 
 import csv
+import logging
 import math
 import os
 import re
@@ -58,6 +59,39 @@ SCENARIOS = (
     ("Sept 11, 2001", date(2001, 9, 5), date(2001, 9, 26)),
 )
 
+LOGGER = logging.getLogger(__name__)
+
+
+def available_data(
+    warnings: list[str], label: str, reader: Any, *args: Any,
+    default: Any = None, **kwargs: Any,
+) -> Any:
+    """Keep a source gap out of dependent metrics and return it to the operator."""
+    try:
+        return reader(*args, **kwargs)
+    except Exception as exc:
+        LOGGER.warning("SOAR report data unavailable: %s (%s)", label, type(exc).__name__, exc_info=True)
+        detail = str(exc) if isinstance(exc, ValueError) else f"Source unavailable ({type(exc).__name__})"
+        message = detail if label in detail else f"{label}: {detail}"
+        warnings.append(message[:500])
+        return default
+
+
+def _optional_number(
+    value: Any, label: str, warnings: list[str], *, positive: bool = False,
+) -> float | None:
+    result = available_data(warnings, label, _number, value, label)
+    if result is not None and positive and result <= 0:
+        warnings.append(f"Missing or invalid {label}; a positive value is required")
+        return None
+    return result
+
+
+def _ratio(numerator: float | None, denominator: float | None) -> float | None:
+    if numerator is None or denominator is None or denominator == 0:
+        return None
+    return numerator / denominator
+
 
 class DiamondValuationDateMismatch(ValueError):
     """The requested date maps to a different Diamond valuation strike."""
@@ -80,7 +114,9 @@ def _compact_date(value: object) -> date:
     return date(int(text[:4]), int(text[4:6]), int(text[6:8]))
 
 
-def _class_b_nav(client: Any, target: date) -> tuple[dict[str, Any], dict[str, Any]]:
+def _class_b_nav(
+    client: Any, target: date, *, require_class_b: bool = True,
+) -> tuple[dict[str, Any], dict[str, Any]]:
     raw = client.get_nav_sheet(SOAR_PARENT_ID, target.isoformat())
     summary = parse_nav_sheet_summary(raw)
     if not summary.get("available"):
@@ -94,6 +130,8 @@ def _class_b_nav(client: Any, target: date) -> tuple[dict[str, Any], dict[str, A
         raise ValueError("Diamond returned the wrong parent fund")
     if summary.get("fund_currency") != "CAD":
         raise ValueError("Diamond returned an unexpected fund currency")
+    if not require_class_b:
+        return summary, raw
     classes = [row for row in summary.get("classes", []) if row.get("class_id") == CLASS_B_ID]
     if len(classes) != 1 or classes[0].get("nav_currency") != "CAD":
         raise ValueError("Diamond Class B (950B) CAD NAV per share is missing")
@@ -129,7 +167,7 @@ def weekly_position_date(client: Any, week_ending: date, bbg: Any = None) -> dat
     for offset in range(5):
         candidate = week_ending - timedelta(days=offset)
         try:
-            _class_b_nav(client, candidate)
+            _class_b_nav(client, candidate, require_class_b=False)
         except DiamondValuationDateMismatch:
             continue
         except DiamondNavUnavailableError:
@@ -304,7 +342,10 @@ def _portfolio_date_matches_report(report_date: date, portfolio_date: date) -> b
     )
 
 
-def _diamond_holdings(client: Any, as_of: date, nav: float) -> list[dict[str, Any]]:
+def _diamond_holdings(
+    client: Any, as_of: date, nav: float | None, warnings: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    warnings = warnings if warnings is not None else []
     response = client.get_portfolio(SOAR_PARENT_ID, as_of.isoformat())
     body = response.get("GetPortfolioResponse") if isinstance(response, dict) else None
     if not isinstance(body, dict) or not _portfolio_date_matches_report(
@@ -313,8 +354,8 @@ def _diamond_holdings(client: Any, as_of: date, nav: float) -> list[dict[str, An
         raise ValueError("Diamond portfolio date does not match the report date")
     holdings = []
     for row in body.get("PortfolioRecordDetails") or []:
-        value = _number(row.get("BaseMarketValue"), "position market value")
-        if abs(value) < 0.01:
+        value = _optional_number(row.get("BaseMarketValue"), "Diamond position market value", warnings)
+        if value is not None and abs(value) < 0.01:
             continue
         ticker = str(row.get("PricingTicker") or "").strip().upper()
         if not re.fullmatch(r"[A-Z0-9.]+ US", ticker):
@@ -327,14 +368,14 @@ def _diamond_holdings(client: Any, as_of: date, nav: float) -> list[dict[str, An
                 "symbol": symbol,
                 "ticker": ticker + " Equity",
                 "name": str(row.get("SecurityName") or ticker).strip(),
-                "quantity": _number(row.get("Quantity"), "position quantity"),
+                "quantity": _optional_number(row.get("Quantity"), f"{ticker} position quantity", warnings),
                 "base_market_value": value,
-                "weight": value / nav,
+                "weight": _ratio(value, nav),
             }
         )
     if not holdings:
         raise ValueError("Diamond returned no priced SOAR ETF positions")
-    return sorted(holdings, key=lambda row: abs(row["base_market_value"]), reverse=True)
+    return sorted(holdings, key=lambda row: abs(row["base_market_value"] or 0), reverse=True)
 
 
 def _history(client: Any, ticker: str, start: date, end: date, fields: list[str]) -> list[dict[str, Any]]:
@@ -358,7 +399,11 @@ def _price_at_or_before(rows: list[dict[str, Any]], target: date) -> float:
     return _number(eligible[-1].get("PX_LAST"), "Bloomberg price")
 
 
-def _performance(client: Any, bbg: Any, as_of: date, navpu: float) -> list[dict[str, Any]]:
+def _performance(
+    client: Any, bbg: Any, as_of: date, navpu: float | None,
+    warnings: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    warnings = warnings if warnings is not None else []
     anchors = (
         ("Last Week", as_of - timedelta(days=7)),
         ("MTD", prior_month_end(as_of)),
@@ -366,47 +411,64 @@ def _performance(client: Any, bbg: Any, as_of: date, navpu: float) -> list[dict[
         ("YTD", prior_year_end(as_of)),
     )
     index_rows = {
-        ticker: _history(bbg, ticker, INCEPTION_DATE, as_of, ["PX_LAST"])
+        ticker: available_data(warnings, f"{ticker} performance history", _history,
+                               bbg, ticker, INCEPTION_DATE, as_of, ["PX_LAST"], default=[])
         for ticker in ("SPTSX Index", "SPX Index")
     }
     current_benchmarks = {
-        ticker: _price_at_or_before(rows, as_of) for ticker, rows in index_rows.items()
+        ticker: available_data(warnings, f"{ticker} current benchmark price", _price_at_or_before, rows, as_of)
+        for ticker, rows in index_rows.items()
     }
     output = []
     for label, target in anchors:
-        actual_date, anchor_navpu = _nav_at_or_before(client, target)
+        anchor = available_data(warnings, f"Class B {label} performance anchor", _nav_at_or_before, client, target) if navpu is not None else None
+        actual_date, anchor_navpu = anchor if anchor else (target, None)
+        benchmark_returns = {}
+        for ticker, rows in index_rows.items():
+            prior = available_data(warnings, f"{ticker} {label} benchmark price", _price_at_or_before, rows, actual_date)
+            ratio = _ratio(current_benchmarks[ticker], prior)
+            benchmark_returns[ticker] = ratio - 1 if ratio is not None else None
+        fund_ratio = _ratio(navpu, anchor_navpu)
         output.append(
             {
                 "label": label,
-                "fund": navpu / anchor_navpu - 1,
-                "tsx": current_benchmarks["SPTSX Index"]
-                / _price_at_or_before(index_rows["SPTSX Index"], actual_date) - 1,
-                "spx": current_benchmarks["SPX Index"]
-                / _price_at_or_before(index_rows["SPX Index"], actual_date) - 1,
+                "fund": fund_ratio - 1 if fund_ratio is not None else None,
+                "tsx": benchmark_returns["SPTSX Index"],
+                "spx": benchmark_returns["SPX Index"],
                 "anchor_date": actual_date.isoformat(),
             }
         )
     years = (as_of - INCEPTION_DATE).days / 365
     inception_benchmark = {
-        ticker: _price_at_or_before(rows, INCEPTION_DATE)
+        ticker: available_data(warnings, f"{ticker} inception benchmark price", _price_at_or_before, rows, INCEPTION_DATE)
         for ticker, rows in index_rows.items()
     }
+    annualized_benchmarks = {}
+    for ticker in index_rows:
+        ratio = _ratio(current_benchmarks[ticker], inception_benchmark[ticker])
+        annualized_benchmarks[ticker] = ratio ** (1 / years) - 1 if ratio is not None and ratio > 0 else None
     output.append(
         {
             "label": "S.I. (annl.)",
-            "fund": _since_inception_annualized(client, bbg, as_of),
-            "tsx": (current_benchmarks["SPTSX Index"] / inception_benchmark["SPTSX Index"]) ** (1 / years) - 1,
-            "spx": (current_benchmarks["SPX Index"] / inception_benchmark["SPX Index"]) ** (1 / years) - 1,
+            "fund": available_data(warnings, "Class B since-inception performance", _since_inception_annualized, client, bbg, as_of) if navpu is not None else None,
+            "tsx": annualized_benchmarks["SPTSX Index"],
+            "spx": annualized_benchmarks["SPX Index"],
             "anchor_date": INCEPTION_DATE.isoformat(),
         }
     )
     return output
 
 
-def _enrich_holdings(bbg: Any, holdings: list[dict[str, Any]], as_of: date) -> None:
+def _enrich_holdings(
+    bbg: Any, holdings: list[dict[str, Any]], as_of: date,
+    warnings: list[str] | None = None,
+) -> None:
+    warnings = warnings if warnings is not None else []
+    if not holdings:
+        return
     tickers = [row["ticker"] for row in holdings]
     start = as_of - timedelta(days=365)
-    refs = bbg.get_reference_data(
+    refs = available_data(warnings, "Bloomberg holding betas", lambda: bbg.get_reference_data(
         tickers=tickers,
         fields=["BETA_RAW_OVERRIDABLE"],
         overrides={
@@ -415,43 +477,100 @@ def _enrich_holdings(bbg: Any, holdings: list[dict[str, Any]], as_of: date) -> N
             "BETA_OVERRIDE_START_DT": start.strftime("%Y%m%d"),
             "BETA_OVERRIDE_END_DT": as_of.strftime("%Y%m%d"),
         },
-    )
+    ), default={}) or {}
     for holding in holdings:
         ticker = holding["ticker"]
         reference = refs.get(ticker) or {}
-        beta = _number(reference.get("BETA_RAW_OVERRIDABLE"), f"{ticker} beta")
-        holding["beta"] = max(-3.0, min(3.0, beta))
-        volume_rows = _history(
-            bbg, ticker, as_of - timedelta(days=45), as_of, ["PX_VOLUME"]
+        beta = _optional_number(reference.get("BETA_RAW_OVERRIDABLE"), f"{ticker} beta", warnings)
+        holding["beta"] = max(-3.0, min(3.0, beta)) if beta is not None else None
+        volume_rows = available_data(
+            warnings, f"{ticker} volume history", _history,
+            bbg, ticker, as_of - timedelta(days=45), as_of, ["PX_VOLUME"], default=[],
         )
-        volumes = [
-            _number(row.get("PX_VOLUME"), f"{ticker} daily volume")
-            for row in volume_rows
-            if parse_iso_date(row.get("date")) <= as_of
-        ][-20:]
-        if len(volumes) < 20 or any(value <= 0 for value in volumes):
-            raise ValueError(f"Fewer than 20 volume observations for {ticker}")
-        holding["adv20"] = sum(volumes) / len(volumes)
-    shorts = [row for row in holdings if row["base_market_value"] < 0]
+        dated_volumes = []
+        invalid_volume = False
+        for row in sorted(volume_rows, key=lambda item: str(item.get("date"))):
+            day = parse_iso_date(row.get("date"))
+            value = row.get("PX_VOLUME")
+            if day > as_of:
+                continue
+            try:
+                volume = _number(value, f"{ticker} daily volume")
+            except ValueError:
+                invalid_volume = True
+                continue
+            if volume > 0:
+                dated_volumes.append((day, volume))
+            else:
+                invalid_volume = True
+        dated_volumes = dated_volumes[-20:]
+        if len(dated_volumes) < 20:
+            warnings.append(f"{ticker}: fewer than 20 valid volume observations; liquidity metrics are unavailable")
+            holding["adv20"] = None
+        else:
+            holding["adv20"] = sum(value for _, value in dated_volumes) / 20
+            holding["adv20_date"] = dated_volumes[-1][0].isoformat()
+            if invalid_volume or dated_volumes[-1][0] < as_of:
+                warnings.append(f"{ticker}: using the latest 20 valid volume observations, through {holding['adv20_date']}")
+    shorts = [row for row in holdings if row["base_market_value"] is not None and row["base_market_value"] < 0]
     if shorts:
-        short_refs = bbg.get_reference_data(
+        short_refs = available_data(warnings, "Bloomberg short interest", lambda: bbg.get_reference_data(
             tickers=[row["ticker"] for row in shorts],
             fields=["SHORT_INT_RATIO", "SHORT_INT_PCT_FLT"],
-        )
+        ), default={}) or {}
         for holding in shorts:
             reference = short_refs.get(holding["ticker"]) or {}
-            holding["short_interest_days"] = _number(
-                reference.get("SHORT_INT_RATIO"), f"{holding['ticker']} short interest days"
-            )
-            holding["short_interest_float"] = _number(
-                reference.get("SHORT_INT_PCT_FLT"), f"{holding['ticker']} short interest % float"
-            )
+            for field, key, label in (
+                ("SHORT_INT_RATIO", "short_interest_days", "short interest days"),
+                ("SHORT_INT_PCT_FLT", "short_interest_float", "short interest % float"),
+            ):
+                value, value_date = _market_value_with_history(
+                    bbg, holding["ticker"], field, reference.get(field), as_of, label, warnings,
+                )
+                holding[key] = value
+                holding[f"{key}_date"] = value_date
+
+
+def _market_value_with_history(
+    bbg: Any, ticker: str, field: str, current: Any, as_of: date,
+    label: str, warnings: list[str],
+) -> tuple[float | None, str | None]:
+    """Use the most recent valid prior market observation when the snapshot is blank."""
+    full_label = f"{ticker} {label}"
+    try:
+        value = _number(current, full_label)
+    except ValueError:
+        value = None
+    if value is not None and value >= 0:
+        return value, None
+    rows = available_data(warnings, f"{full_label} prior observations", bbg.get_historical_data,
+                          ticker=ticker, start_date=(as_of - timedelta(days=365)).isoformat(),
+                          end_date=as_of.isoformat(), fields=[field], adjustment_profile="raw", default=[])
+    for row in sorted(rows, key=lambda item: str(item.get("date")), reverse=True):
+        day = parse_iso_date(row.get("date"))
+        if not as_of - timedelta(days=365) <= day <= as_of:
+            continue
+        try:
+            value = _number(row.get(field), full_label)
+        except ValueError:
+            continue
+        if value >= 0:
+            warnings.append(f"{full_label}: using last known value {value:g} from {day.isoformat()}")
+            return value, day.isoformat()
+    warnings.append(f"Missing or invalid {full_label}; no prior value was available in the past year")
+    return None, None
 
 
 def _liquidity(holdings: list[dict[str, Any]], stress: bool) -> dict[str, dict[str, float | int | None]]:
     output = {}
     for label, side in (("long", 1), ("short", -1)):
+        if not holdings or any(row["base_market_value"] is None for row in holdings):
+            output[label] = {"names": None, "liquid": None, "pct_names": None, "pct_notional": None}
+            continue
         rows = [row for row in holdings if row["base_market_value"] * side > 0]
+        if any(row.get("adv20") is None or row.get("quantity") is None for row in rows):
+            output[label] = {"names": len(rows), "liquid": None, "pct_names": None, "pct_notional": None}
+            continue
         liquid = [
             row for row in rows
             if abs(row["quantity"]) < row["adv20"] * (0.1 if stress else 1) / 3
@@ -467,22 +586,30 @@ def _liquidity(holdings: list[dict[str, Any]], stress: bool) -> dict[str, dict[s
     return output
 
 
-def _scenarios(bbg: Any, holdings: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _scenarios(
+    bbg: Any, holdings: list[dict[str, Any]], warnings: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    warnings = warnings if warnings is not None else []
     weights = {row["ticker"]: row["weight"] for row in holdings}
     output = []
     for label, start, end in SCENARIOS:
+        if not weights or any(weight is None for weight in weights.values()):
+            warnings.append(f"{label}: position weights are unavailable for scenario analysis")
+            output.append({"label": label, "return": None, "start": start.isoformat(), "end": end.isoformat()})
+            continue
         pairs = {}
         for ticker in weights:
             scenario_ticker = "SOXX US Equity" if ticker == "SMH US Equity" else ticker
-            rows = _history(bbg, scenario_ticker, start, end, ["PX_LAST"])
-            pairs[ticker] = (
-                _price_at_or_before(rows, start),
-                _price_at_or_before(rows, end),
-            )
+            rows = available_data(warnings, f"{label}: {ticker} price history", _history,
+                                  bbg, scenario_ticker, start, end, ["PX_LAST"], default=[])
+            first = available_data(warnings, f"{label}: {ticker} start price", _price_at_or_before, rows, start)
+            last = available_data(warnings, f"{label}: {ticker} end price", _price_at_or_before, rows, end)
+            if first is not None and last is not None:
+                pairs[ticker] = (first, last)
         output.append(
             {
                 "label": label,
-                "return": weighted_scenario_return(weights, pairs),
+                "return": available_data(warnings, f"{label} scenario return", weighted_scenario_return, weights, pairs),
                 "start": start.isoformat(),
                 "end": end.isoformat(),
             }
@@ -531,35 +658,50 @@ def _production_model_returns(supabase_client: Any, as_of: date) -> dict[date, f
 
 def collect_soar_risk_report(
     *, as_of: date, diamond: Any, bbg: Any, supabase_client: Any,
-    psc_connection: Any, generated_at: datetime,
+    psc_connection: Any, generated_at: datetime, warnings: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Collect a fully sourced report; raise rather than emit partial risk metrics."""
+    """Collect available data; return source gaps separately from the PDF values."""
+    warnings = warnings if warnings is not None else []
     if as_of < MODEL_HANDOFF_DATE:
         raise ValueError("SOAR report dates before 2026-10-23 are unsupported")
-    nav_summary, _ = _class_b_nav(diamond, as_of)
-    nav = _number(nav_summary.get("net_asset_value_native"), "Diamond fund NAV")
-    if nav <= 0:
-        raise ValueError("Diamond fund NAV must be positive")
-    navpu = _number(nav_summary["classes"][0]["navpu"], "Class B NAV per share")
-    holdings = _diamond_holdings(diamond, as_of, nav)
-    _enrich_holdings(bbg, holdings, as_of)
-    performance = _performance(diamond, bbg, as_of, navpu)
-    actual_returns = _psc_daily_returns(psc_connection, as_of)
-    var, var_observations = historical_var_95(actual_returns.items(), as_of)
+    nav_result = available_data(warnings, "Diamond NAV sheet", _class_b_nav,
+                                diamond, as_of, require_class_b=False)
+    nav_summary = nav_result[0] if nav_result else {}
+    nav = _optional_number(nav_summary.get("net_asset_value_native"), "Diamond fund NAV", warnings, positive=True)
+    class_b = [row for row in nav_summary.get("classes", []) if row.get("class_id") == CLASS_B_ID and row.get("nav_currency") == "CAD"]
+    navpu = _optional_number(class_b[0].get("navpu") if len(class_b) == 1 else None,
+                             "Class B NAV per share", warnings, positive=True)
+    holdings = available_data(warnings, "Diamond portfolio holdings", _diamond_holdings,
+                              diamond, as_of, nav, warnings, default=[])
+    _enrich_holdings(bbg, holdings, as_of, warnings)
+    performance = _performance(diamond, bbg, as_of, navpu, warnings)
+    actual_returns = available_data(warnings, "PSC daily return history", _psc_daily_returns,
+                                    psc_connection, as_of, default={})
+    var, var_observations = available_data(warnings, "One-day VaR", historical_var_95,
+                                          actual_returns.items(), as_of, default=(None, 0))
     legacy = {
-        day: value for day, value in _read_model_csv(MODEL_TXT_PATH, "%m/%d/%Y", "return").items()
+        day: value for day, value in available_data(warnings, "Legacy SOAR model history", _read_model_csv,
+                                                  MODEL_TXT_PATH, "%m/%d/%Y", "return", default={}).items()
         if day <= MODEL_LEGACY_LAST_DATE
     }
-    gap = _read_model_csv(MODEL_GAP_PATH, "%Y-%m-%d", "return_percent")
-    production = _production_model_returns(supabase_client, as_of)
-    model_returns = merge_model_returns(legacy, gap, production)
-    actual_growth, model_growth, slippage = growth_series(actual_returns, model_returns, as_of)
-    longs = [row for row in holdings if row["base_market_value"] > 0]
-    shorts = [row for row in holdings if row["base_market_value"] < 0]
-    long_notional = sum(row["base_market_value"] for row in longs)
-    short_notional = sum(row["base_market_value"] for row in shorts)
-    long_beta = sum(row["base_market_value"] * row["beta"] for row in longs)
-    short_beta = sum(abs(row["base_market_value"]) * row["beta"] for row in shorts)
+    gap = available_data(warnings, "SOAR model bridge history", _read_model_csv,
+                          MODEL_GAP_PATH, "%Y-%m-%d", "return_percent", default={})
+    production = available_data(warnings, "Production SOAR model history", _production_model_returns,
+                                supabase_client, as_of, default={})
+    model_returns = available_data(warnings, "Combined SOAR model history", merge_model_returns,
+                                   legacy, gap, production, default={})
+    actual_growth, model_growth, slippage = available_data(warnings, "Model versus actual chart", growth_series,
+                                                          actual_returns, model_returns, as_of, default=([], [], []))
+    longs = [row for row in holdings if row["base_market_value"] is not None and row["base_market_value"] > 0]
+    shorts = [row for row in holdings if row["base_market_value"] is not None and row["base_market_value"] < 0]
+    complete_positions = bool(holdings) and all(row["base_market_value"] is not None for row in holdings)
+    long_notional = sum(row["base_market_value"] for row in longs) if complete_positions else None
+    short_notional = sum(row["base_market_value"] for row in shorts) if complete_positions else None
+    long_beta = sum(row["base_market_value"] * row["beta"] for row in longs) if complete_positions and all(row.get("beta") is not None for row in longs) else None
+    short_beta = sum(abs(row["base_market_value"]) * row["beta"] for row in shorts) if complete_positions and all(row.get("beta") is not None for row in shorts) else None
+    net_notional = long_notional + short_notional if complete_positions else None
+    gross_notional = long_notional - short_notional if complete_positions else None
+    net_beta = long_beta - short_beta if long_beta is not None and short_beta is not None else None
     return {
         "fund": "The Soar Fund",
         "position_date": as_of.isoformat(),
@@ -570,28 +712,28 @@ def collect_soar_risk_report(
         "class_b_id": CLASS_B_ID,
         "performance": performance,
         "holdings": holdings,
-        "trades": _psc_weekly_trades(psc_connection, as_of),
+        "trades": available_data(warnings, "PSC weekly trades", _psc_weekly_trades, psc_connection, as_of, default=[]),
         "trade_week_start": week_start(as_of).isoformat(),
         "exposure": {
-            "long": long_notional / nav,
-            "short": short_notional / nav,
-            "net": (long_notional + short_notional) / nav,
-            "gross": (long_notional - short_notional) / nav,
+            "long": _ratio(long_notional, nav),
+            "short": _ratio(short_notional, nav),
+            "net": _ratio(net_notional, nav),
+            "gross": _ratio(gross_notional, nav),
         },
         "beta": {
-            "long": long_beta / long_notional if long_notional else None,
-            "short": short_beta / abs(short_notional) if short_notional else None,
-            "adjusted_long": long_beta / nav,
-            "adjusted_short": -short_beta / nav,
-            "adjusted_net": (long_beta - short_beta) / nav,
+            "long": _ratio(long_beta, long_notional),
+            "short": _ratio(short_beta, abs(short_notional) if short_notional is not None else None),
+            "adjusted_long": _ratio(long_beta, nav),
+            "adjusted_short": _ratio(-short_beta if short_beta is not None else None, nav),
+            "adjusted_net": _ratio(net_beta, nav),
         },
         "liquidity": _liquidity(holdings, stress=False),
         "stressed_liquidity": _liquidity(holdings, stress=True),
-        "short_interest": sorted(shorts, key=lambda row: row["short_interest_days"], reverse=True)[:5],
-        "short_interest_float": sorted(shorts, key=lambda row: row["short_interest_float"], reverse=True)[:5],
+        "short_interest": sorted(shorts, key=lambda row: row.get("short_interest_days") if row.get("short_interest_days") is not None else -math.inf, reverse=True)[:5],
+        "short_interest_float": sorted(shorts, key=lambda row: row.get("short_interest_float") if row.get("short_interest_float") is not None else -math.inf, reverse=True)[:5],
         "var_95_1d": var,
         "var_observations": var_observations,
-        "scenarios": _scenarios(bbg, holdings),
+        "scenarios": _scenarios(bbg, holdings, warnings),
         "chart": {
             "actual_growth": [(day.isoformat(), value) for day, value in actual_growth],
             "model_growth": [(day.isoformat(), value) for day, value in model_growth],
@@ -604,4 +746,5 @@ def collect_soar_risk_report(
             "var": "PSC daily P&L / (prior NAV + transfers), trailing 365 days",
             "model": "Legacy TXT through 2026-10-16; user bridge through 2026-10-23; production reference portfolio thereafter",
         },
+        "warnings": list(dict.fromkeys(warnings)),
     }

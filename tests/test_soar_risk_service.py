@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import sys
 import tempfile
 import unittest
@@ -61,22 +62,58 @@ class SoarRiskServiceTests(unittest.TestCase):
             generate.assert_not_called()
         self.assertEqual(response.status_code, 422)
 
-    def test_route_explains_alphadesk_connection_failure(self) -> None:
+    def test_route_continues_when_alphadesk_is_unavailable(self) -> None:
+        def collect(**kwargs):
+            self.assertIsNone(kwargs["psc_connection"])
+            return {"position_date": REPORT_DATE.isoformat(), "warnings": kwargs["warnings"]}
+
         with (
             patch("sggg.soar_risk_service.get_diamond_client", return_value=object()),
             patch("sggg.soar_risk_service.weekly_position_date", return_value=REPORT_DATE),
             patch("sggg.soar_risk_service.pyodbc.connect", side_effect=pyodbc.Error("private host timed out")),
-            self.assertLogs(level="ERROR"),
+            patch("sggg.soar_risk_service.collect_soar_risk_report", side_effect=collect),
+            patch("sggg.soar_risk_service.build_soar_risk_pdf", return_value=b"%PDF-test"),
+            self.assertLogs(level="WARNING"),
         ):
             response = self.client.post(
                 "/sggg/risk-reports/soar",
                 headers={"Authorization": "Bearer test-key"},
-                json={"as_of": REPORT_DATE.isoformat()},
+                json={"as_of": REPORT_DATE.isoformat(), "response_format": "json"},
             )
-        self.assertEqual(response.status_code, 503)
-        self.assertIn("AlphaDesk (PSC)", response.json["error"])
-        self.assertIn("check the PSC connection in DataBridge", response.json["error"])
-        self.assertNotIn("private host", response.json["error"])
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(base64.b64decode(response.json["pdf_base64"]), b"%PDF-test")
+        self.assertIn("AlphaDesk (PSC)", response.json["warnings"][0])
+        self.assertNotIn("private host", str(response.json))
+
+    def test_preview_and_save_return_warnings_outside_pdf(self) -> None:
+        report = {"position_date": REPORT_DATE.isoformat(), "warnings": ["Missing test field"],
+                  "fund_nav": None, "class_b_navpu": None}
+        headers = {"Authorization": "Bearer test-key"}
+        with (
+            patch("sggg.soar_risk_service.generate_soar_risk_report", return_value=(report, b"%PDF-test")),
+            patch("sggg.soar_risk_service.save_soar_risk_report", return_value=Path("reports/test.pdf")),
+        ):
+            preview = self.client.post("/sggg/risk-reports/soar", headers=headers,
+                                       json={"as_of": REPORT_DATE.isoformat(), "response_format": "json"})
+            saved = self.client.post("/sggg/risk-reports/soar", headers=headers,
+                                     json={"as_of": REPORT_DATE.isoformat(), "save_to_disk": True})
+            legacy = self.client.post("/sggg/risk-reports/soar", headers=headers,
+                                      json={"as_of": REPORT_DATE.isoformat()})
+        self.assertEqual(preview.status_code, 200)
+        self.assertEqual(base64.b64decode(preview.json["pdf_base64"]), b"%PDF-test")
+        self.assertEqual(preview.json["warnings"], report["warnings"])
+        self.assertEqual(saved.status_code, 200)
+        self.assertEqual(saved.json["warnings"], report["warnings"])
+        self.assertEqual(legacy.data, b"%PDF-test")
+        self.assertEqual(legacy.headers["X-Report-Warning-Count"], "1")
+
+    def test_invalid_response_format_does_not_generate(self) -> None:
+        with patch("sggg.soar_risk_service.generate_soar_risk_report") as generate:
+            response = self.client.post("/sggg/risk-reports/soar",
+                headers={"Authorization": "Bearer test-key"},
+                json={"as_of": REPORT_DATE.isoformat(), "response_format": "html"})
+            generate.assert_not_called()
+        self.assertEqual(response.status_code, 400)
 
     def test_holiday_week_uses_actual_position_date_for_pdf_and_save(self) -> None:
         report = {

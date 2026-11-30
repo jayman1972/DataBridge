@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import io
 import logging
 import os
@@ -18,7 +19,11 @@ import pyodbc
 from flask import Flask, jsonify, request, send_file
 
 from sggg.diamond_client import get_diamond_client
-from sggg.soar_risk_data import collect_soar_risk_report, weekly_position_date
+from sggg.soar_risk_data import (
+    available_data,
+    collect_soar_risk_report,
+    weekly_position_date,
+)
 from sggg.soar_risk_math import parse_iso_date, previous_friday
 from sggg.soar_risk_pdf import build_soar_risk_pdf
 
@@ -35,19 +40,24 @@ LOGGER = logging.getLogger(__name__)
 def generate_soar_risk_report(
     *, as_of: date, bbg: Any, supabase_client: Any,
 ) -> tuple[dict[str, Any], bytes]:
-    diamond = get_diamond_client()
-    if diamond is None:
-        raise RuntimeError("Diamond connection is unavailable")
-    position_date = weekly_position_date(diamond, as_of, bbg)
-    connection = pyodbc.connect("DSN=PSC_VIEWER", timeout=15)
+    if as_of.weekday() != 4:
+        raise ValueError("Week-ending date must be a Friday")
+    warnings: list[str] = []
+    diamond = available_data(warnings, "Diamond connection", get_diamond_client)
+    position_date = available_data(warnings, "Weekly Diamond NAV strike", weekly_position_date,
+                                   diamond, as_of, bbg, default=as_of)
+    connection = available_data(warnings, "AlphaDesk (PSC) connection", pyodbc.connect,
+                                "DSN=PSC_VIEWER", timeout=15)
     try:
         report = collect_soar_risk_report(
             as_of=position_date, diamond=diamond, bbg=bbg,
             supabase_client=supabase_client, psc_connection=connection,
             generated_at=datetime.now(TORONTO),
+            warnings=warnings,
         )
     finally:
-        connection.close()
+        if connection is not None:
+            connection.close()
     return report, build_soar_risk_pdf(report)
 
 
@@ -91,7 +101,11 @@ def register_soar_risk_routes(
         supplied = request.headers.get("Authorization", "").removeprefix("Bearer ").strip()
         if not service_key or not secrets.compare_digest(supplied, service_key):
             return jsonify({"error": "Unauthorized"}), 401
-        payload = request.get_json(silent=True) or {}
+        payload = request.get_json(silent=True)
+        if not isinstance(payload, dict):
+            return jsonify({"error": "A JSON request body is required"}), 400
+        if payload.get("response_format") not in (None, "pdf", "json"):
+            return jsonify({"error": "response_format must be pdf or json"}), 400
         try:
             as_of = parse_iso_date(payload.get("as_of"))
             if as_of > datetime.now(TORONTO).date():
@@ -109,8 +123,16 @@ def register_soar_risk_routes(
                         "position_date": report["position_date"],
                         "fund_nav": report["fund_nav"],
                         "class_b_navpu": report["class_b_navpu"],
+                        "warnings": report.get("warnings", []),
                     }
                 )
+            if payload.get("response_format") == "json":
+                return jsonify({
+                    "position_date": report["position_date"],
+                    "filename": report_filename(position_date),
+                    "pdf_base64": base64.b64encode(pdf).decode("ascii"),
+                    "warnings": report.get("warnings", []),
+                })
             response = send_file(
                 io.BytesIO(pdf),
                 mimetype="application/pdf",
@@ -118,6 +140,7 @@ def register_soar_risk_routes(
                 download_name=report_filename(position_date),
             )
             response.headers["X-Report-Position-Date"] = position_date.isoformat()
+            response.headers["X-Report-Warning-Count"] = str(len(report.get("warnings", [])))
             return response
         except (TypeError, ValueError) as exc:
             return jsonify({"error": str(exc)}), 422
@@ -159,18 +182,20 @@ def start_soar_risk_scheduler(*, bbg: Any, supabase_client: Any) -> threading.Th
             week_ending = scheduled_report_due()
             if week_ending is not None and week_ending != completed_week:
                 try:
-                    diamond = get_diamond_client()
-                    if diamond is None:
-                        raise RuntimeError("Diamond connection is unavailable")
-                    position_date = weekly_position_date(diamond, week_ending, bbg)
+                    warnings: list[str] = []
+                    diamond = available_data(warnings, "Diamond connection", get_diamond_client)
+                    position_date = available_data(warnings, "Weekly Diamond NAV strike", weekly_position_date,
+                                                   diamond, week_ending, bbg, default=week_ending)
                     destination = OUTPUT_DIR / report_filename(position_date)
                     if destination.is_file():
                         completed_week = week_ending
                     else:
-                        _, pdf = generate_soar_risk_report(
+                        report, pdf = generate_soar_risk_report(
                             as_of=week_ending, bbg=bbg, supabase_client=supabase_client,
                         )
-                        saved = save_soar_risk_report(position_date, pdf)
+                        saved = save_soar_risk_report(parse_iso_date(report["position_date"]), pdf)
+                        if report.get("warnings"):
+                            LOGGER.warning("[soar-risk] saved with data gaps: %s", "; ".join(report["warnings"]))
                         print(f"[soar-risk] saved {saved}", flush=True)
                         completed_week = week_ending
                         last_error = None

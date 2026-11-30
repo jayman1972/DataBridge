@@ -78,7 +78,8 @@ class SoarWeeklyDateTests(unittest.TestCase):
     def test_friday_holiday_uses_last_exact_weekly_strike(self) -> None:
         friday = date(2026, 4, 3)  # Good Friday; SOAR struck on Thursday.
 
-        def nav(_client: object, day: date) -> tuple[dict, dict]:
+        def nav(_client: object, day: date, *, require_class_b: bool = True) -> tuple[dict, dict]:
+            self.assertFalse(require_class_b)
             if day == friday:
                 raise DiamondValuationDateMismatch("Diamond returned 2026-04-10")
             if day == date(2026, 4, 2):
@@ -107,7 +108,8 @@ class SoarWeeklyDateTests(unittest.TestCase):
         bbg = Mock()
         bbg.get_historical_data.return_value = [{"date": "2026-04-02", "PX_LAST": 1.0}]
 
-        def nav(_client: object, day: date) -> tuple[dict, dict]:
+        def nav(_client: object, day: date, *, require_class_b: bool = True) -> tuple[dict, dict]:
+            self.assertFalse(require_class_b)
             if day == friday:
                 raise pending
             self.assertEqual(day, date(2026, 4, 2))

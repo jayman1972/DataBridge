@@ -54,12 +54,26 @@ class RecordedClient:
             ]
         }
         self.queried = []
+        self.stale = False
+
+    def rpc(self, method, params):
+        if method != "verify_sggg_recorded_trade_risk":
+            raise AssertionError(f"Unexpected save check: {method}")
+        self.queried.append(method)
+        for table, owner in (("bt_sggg_trade_batches", "created_by"), ("bt_sggg_trade_exports", "exported_by")):
+            records = (
+                RecordedQuery(self.records.get(table, []))
+                .eq(owner, params["p_user"])
+                .eq("filename", params["p_filename"])
+                .eq("payload_sha256", params["p_digest"])
+                .execute().data
+            )
+            if records:
+                return SimpleNamespace(execute=lambda: SimpleNamespace(data="stale" if self.stale else "ready"))
+        return SimpleNamespace(execute=lambda: SimpleNamespace(data="missing"))
 
     def table(self, table):
-        if table not in ("bt_sggg_trade_batches", "bt_sggg_trade_exports"):
-            raise AssertionError(f"Save must not reload business data: {table}")
-        self.queried.append(table)
-        return RecordedQuery(self.records.get(table, []))
+        raise AssertionError(f"Save must not reload business data: {table}")
 
 
 class ReviewedTradeSaveTest(unittest.TestCase):
@@ -100,6 +114,23 @@ class ReviewedTradeSaveTest(unittest.TestCase):
                 self.assertEqual(response.status_code, 200, response.get_json())
                 self.assertEqual((Path(directory) / filename).read_bytes(), csv.encode("utf-8"))
                 self.assertNotIn("bt_sggg_trade_drafts", client.queried)
+
+    def test_recorded_file_is_not_written_after_fund_risk_changes(self):
+        client = RecordedClient("bt_sggg_trade_batches", "created_by", "file", "hash")
+        client.stale = True
+        app = Flask(__name__)
+        register_sggg_production_routes(app, supabase_client=client, supabase_url="test", service_key="test")
+        with (
+            patch("sggg.production_routes._authenticated_admin_user_id", return_value=("user", None, 200)),
+            patch("sggg.production_routes.save_alphadesk_trade_file") as write,
+        ):
+            response = app.test_client().post(
+                "/sggg/alphadesk-trade-file",
+                json={"filename": "file", "csv": "content", "payload_sha256": "hash"},
+            )
+        self.assertEqual(response.status_code, 422)
+        self.assertIn("Fund risk settings", response.get_json()["error"])
+        write.assert_not_called()
 
     def test_missing_admin_session_never_writes(self):
         app = Flask(__name__)

@@ -64,24 +64,15 @@ def _authenticated_admin_user_id(
 def verify_recorded_trade_file(
     client: Any, user_id: str, filename: str, digest: str
 ) -> None:
-    """Require the caller's recorded file, without rerunning trade-sizing policy."""
-    for table, owner in (
-        ("bt_sggg_trade_batches", "created_by"),
-        ("bt_sggg_trade_exports", "exported_by"),
-    ):
-        records = (
-            client.table(table)
-            .select("id")
-            .eq(owner, user_id)
-            .eq("filename", filename)
-            .eq("payload_sha256", digest)
-            .limit(1)
-            .execute()
-            .data
-        )
-        if records:
-            return
-    raise ValueError("A matching export record owned by your account is required.")
+    """Check the recorded file and risk revision, without resizing the order."""
+    result = client.rpc(
+        "verify_sggg_recorded_trade_risk",
+        {"p_user": user_id, "p_filename": filename, "p_digest": digest},
+    ).execute()
+    if result.data == "stale":
+        raise ValueError("Fund risk settings or selected drafts changed. Refresh production drafts before exporting.")
+    if result.data != "ready":
+        raise ValueError("A matching export record owned by your account is required.")
 
 
 def register_sggg_production_routes(

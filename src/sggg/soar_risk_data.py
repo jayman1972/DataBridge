@@ -516,13 +516,13 @@ def _enrich_holdings(
     if shorts:
         short_refs = available_data(warnings, "Bloomberg short interest", lambda: bbg.get_reference_data(
             tickers=[row["ticker"] for row in shorts],
-            fields=["SHORT_INT_RATIO", "SHORT_INT_PCT_FLT"],
+            fields=["SHORT_INT_RATIO", "SI_PERCENT_EQUITY_FLOAT"],
         ), default={}) or {}
         for holding in shorts:
             reference = short_refs.get(holding["ticker"]) or {}
             for field, key, label in (
                 ("SHORT_INT_RATIO", "short_interest_days", "short interest days"),
-                ("SHORT_INT_PCT_FLT", "short_interest_float", "short interest % float"),
+                ("SI_PERCENT_EQUITY_FLOAT", "short_interest_float", "short interest % float"),
             ):
                 value, value_date = _market_value_with_history(
                     bbg, holding["ticker"], field, reference.get(field), as_of, label, warnings,
@@ -586,6 +586,15 @@ def _liquidity(holdings: list[dict[str, Any]], stress: bool) -> dict[str, dict[s
     return output
 
 
+def _scenario_prices(bbg: Any, ticker: str, start: date, end: date) -> tuple[float, float]:
+    # Use a single series for both endpoints. TLT launched on July 26, 2002.
+    source = "SOXX US Equity" if ticker == "SMH US Equity" else ticker
+    if ticker == "TLT US Equity" and end < date(2002, 7, 26):
+        source = "LT11TRUU Index"  # Bloomberg U.S. Treasury 20+ Year Total Return
+    rows = _history(bbg, source, start, end, ["PX_LAST"])
+    return _price_at_or_before(rows, start), _price_at_or_before(rows, end)
+
+
 def _scenarios(
     bbg: Any, holdings: list[dict[str, Any]], warnings: list[str] | None = None,
 ) -> list[dict[str, Any]]:
@@ -599,17 +608,19 @@ def _scenarios(
             continue
         pairs = {}
         for ticker in weights:
-            scenario_ticker = "SOXX US Equity" if ticker == "SMH US Equity" else ticker
-            rows = available_data(warnings, f"{label}: {ticker} price history", _history,
-                                  bbg, scenario_ticker, start, end, ["PX_LAST"], default=[])
-            first = available_data(warnings, f"{label}: {ticker} start price", _price_at_or_before, rows, start)
-            last = available_data(warnings, f"{label}: {ticker} end price", _price_at_or_before, rows, end)
-            if first is not None and last is not None:
-                pairs[ticker] = (first, last)
+            pair = available_data(warnings, f"{label}: {ticker} price history",
+                                  _scenario_prices, bbg, ticker, start, end)
+            if pair is not None:
+                pairs[ticker] = pair
+        # A missing leg already has a specific warning. Never drop its weight or
+        # run the calculation with an incomplete price map.
+        result = None
+        if len(pairs) == len(weights):
+            result = available_data(warnings, f"{label} scenario return", weighted_scenario_return, weights, pairs)
         output.append(
             {
                 "label": label,
-                "return": available_data(warnings, f"{label} scenario return", weighted_scenario_return, weights, pairs),
+                "return": result,
                 "start": start.isoformat(),
                 "end": end.isoformat(),
             }

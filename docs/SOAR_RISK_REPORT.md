@@ -49,7 +49,13 @@ does not execute the Excel workbook. Its sources and calculation rules are:
   trailing year with at least 240 daily observations. The old manually entered
   VaR is not carried forward.
 - ETF beta, 20-day volume, short interest, benchmark prices, and historic ETF
-  scenario prices: Bloomberg. Scenario P&L applies each historic ETF move to
+  scenario prices: Bloomberg. As in the original SOAR workbook, short holdings
+  are ranked by market days to cover (`SHORT_INT_RATIO`) and market short
+  interest as a percentage of float (`SI_PERCENT_EQUITY_FLOAT`, already in
+  percentage points). SOAR's own weight is shown separately. For scenarios
+  entirely before TLT's July 26, 2002 inception, both endpoints use Bloomberg's
+  U.S. Treasury 20+ Year Total Return index (`LT11TRUU Index`) as a proxy.
+  Scenario P&L applies each historic ETF or proxy move to
   the current signed portfolio weight; it is an estimate, not a forecast.
 - Model-vs-actual chart: the legacy SOAR TXT through 2026-10-16, the
   user-supplied 2026-10-19 through 2026-10-23 bridge CSV, then the production

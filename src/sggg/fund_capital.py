@@ -1,4 +1,4 @@
-"""Diamond production capital with same-date PSC transfers and PSC holdings."""
+"""Fund-specific production capital with same-date PSC transfers and PSC holdings."""
 
 from __future__ import annotations
 
@@ -299,7 +299,7 @@ def register_fund_capital_routes(app: Any, *, service_key: str) -> None:
                 request.headers.get("Authorization", "").removeprefix("Bearer ").strip()
             )
             if not service_key or not secrets.compare_digest(token, service_key):
-                raise ValueError("Service authorization is required for Diamond sizing")
+                raise ValueError("Service authorization is required for production sizing")
             return fetch_fund_capital(fund, nav_date, diamond=True)
         return fetch_fund_capital(fund, nav_date)
 

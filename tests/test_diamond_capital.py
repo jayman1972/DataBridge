@@ -46,24 +46,24 @@ class TestDiamondCapital(unittest.TestCase):
             patch.object(dc, "get_diamond_client")
         ).return_value
 
-    def test_parent_identity_and_cad_for_all_five(self):
-        self.assertEqual(set(dc.PARENTS), FUNDS)
-        self.assertEqual(len(set(dc.PARENTS.values())), 5)
-        for fund in FUNDS:
+    def test_parent_identity_and_cad_for_daily_diamond_funds(self):
+        self.assertEqual(set(dc.PARENTS), FUNDS - {dc.SOAR})
+        self.assertEqual(len(set(dc.PARENTS.values())), 4)
+        for fund in dc.PARENTS:
             self.api.get_nav_sheet.return_value = sheet(1000, fund=fund)
             self.assertEqual(read(fund, transfers=-200)["nav_after_flows"], 800)
             self.api.get_nav_sheet.assert_called_with(
-                dc.PARENTS[fund], "2026-12-04", timeout_sec=25
+                dc.PARENTS[fund], "2026-12-04", timeout_sec=15
             )
 
-    def test_outage_requires_recent_official_evidence(self):
+    def test_outage_checks_recent_official_evidence_first(self):
         self.api.get_nav_sheet.return_value = sheet(1000)
         read()
         self.api.get_nav_sheet.side_effect = dc.requests.Timeout()
         row = read(day="2026-12-07", psc=975, history=[(20261204, 0)])
         self.assertEqual(row["diamond_nav"], 1000)
         with self.assertRaises(ValueError):
-            read(day="2026-12-14", psc=975, history=[(20261207, 0)])
+            read(day="2026-12-14", psc=975, history=[])
 
     def test_oil_demand_regressions(self):
         for day, bad, nav, flow, px, fx, expected in [
@@ -109,7 +109,7 @@ class TestDiamondCapital(unittest.TestCase):
 
     def test_fail_closed(self):
         for invalid in [
-            sheet(100, fund=dc.SOAR),
+            sheet(100, fund="EHP Select Alt"),
             sheet(100, FundCurrency="USD"),
             sheet(100, day="2026-12-07"),
             sheet(None),
@@ -123,27 +123,62 @@ class TestDiamondCapital(unittest.TestCase):
             read(transfers=None)
 
     def test_checked_fallback_excludes_target_day_transfers(self):
-        self.api.get_nav_sheet.side_effect = [
-            dc.DiamondNavUnavailableError("Missing", end_date="2026-12-04"),
-            sheet(1000, "2026-12-03"),
-        ]
+        self.api.get_nav_sheet.return_value = sheet(1000, "2026-12-03")
+        read(day="2026-12-03")
+        self.api.get_nav_sheet.side_effect = dc.DiamondNavUnavailableError(
+            "Missing", end_date="2026-12-04"
+        )
         result = read(psc=805, transfers=-50, history=[(20261203, -200)])
         self.assertEqual(result["source"], "alphadesk_checked")
         self.assertEqual(result["intervening_transfers"], -200)
         self.assertEqual(result["nav_after_flows"], 755)
 
-    def test_soar_weekly_guard(self):
-        self.api.get_nav_sheet.return_value = sheet(1000, fund=dc.SOAR)
+    def test_soar_daily_including_friday_and_month_end(self):
+        with patch.object(
+            dc, "get_diamond_client", side_effect=AssertionError("No Diamond for SOAR")
+        ):
+            for day in ["2026-11-30", "2026-12-04", "2026-12-07"]:
+                row = read(dc.SOAR, day, 1500, -75)
+                self.assertEqual(row["nav_after_flows"], 1425)
+                self.assertEqual(row["source"], "alphadesk_daily")
+                self.assertEqual(row, read(dc.SOAR, day, 1800, -75))
+                self.assertNotIn("diamond_date", row)
+            for bad in [0, None, float("nan"), -100]:
+                with self.assertRaises(ValueError):
+                    read(dc.SOAR, "2026-12-08", bad)
+
+    def test_cold_outage_for_all_four_funds(self):
+        for fund, failure in zip(
+            dc.PARENTS,
+            [
+                RuntimeError("503"),
+                dc.requests.Timeout(),
+                dc.requests.ConnectionError(),
+                dc.DiamondNavUnavailableError("missing", end_date="2026-12-04"),
+            ],
+            strict=True,
+        ):
+            self.api.get_nav_sheet.side_effect = failure
+            row = read(fund, psc=820, transfers=-10, history=[(20261203, 1000, -200)])
+            self.assertEqual(row["source"], "alphadesk_prior_checked")
+            self.assertEqual(row["prior_date"], "2026-12-03")
+            self.assertEqual(row["nav_after_flows"], 810)
+
+    def test_missing_credentials_and_invalid_prior_values(self):
+        dc.get_diamond_client.return_value = None
         for psc, history in [
-            (1500, [(20261204, 0)]),
-            (900, [(20261204, 0)]),
+            (40294611.61, [(20261203, 19780819.89, 0)]),
+            (24052900.78, [(20261203, 18442269.69, -50000)]),
+            (1000, [(20261203, 1000, None)]),
+            (1000, [(20261203, 1000, 0)] * 2),
+            (1000, [(20261125, 1000, 0)]),
             (1000, []),
-            (1000, [(20261204, None)]),
         ]:
             with self.assertRaises(ValueError):
-                read(dc.SOAR, "2026-12-07", psc, 0, history)
-        row = read(dc.SOAR, "2026-12-07", 975, 0, [(20261204, 0)])
-        self.assertEqual(row["diamond_date"], "2026-12-04")
+                read(psc=psc, history=history)
+        self.assertEqual(
+            read(psc=985, history=[(20261203, 1000, 0)])["nav_after_flows"], 985
+        )
 
     def test_routes_opt_in_together(self):
         app = Flask(__name__)

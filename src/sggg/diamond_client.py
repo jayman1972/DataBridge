@@ -215,12 +215,14 @@ class DiamondAPIClient:
         valuation_date: str,
         *,
         auth_key: str | None = None,
+        timeout_sec: int | None = None,
     ) -> Any:
         return fetch_nav_sheet(
             self.base_url,
             fund_id,
             valuation_date,
             auth_key=auth_key or self._ensure_auth(),
+            timeout_sec=timeout_sec,
         )
 
     def get_fund_details(self, fund_id: str) -> Any:
@@ -249,6 +251,7 @@ def _diamond_post(
     auth_key: str,
     *,
     accept_json: bool = True,
+    timeout_sec: int | None = None,
 ) -> Any:
     """Thread-safe Diamond POST (no client lock during HTTP)."""
     if not REQUESTS_AVAILABLE:
@@ -260,7 +263,8 @@ def _diamond_post(
         "Content-Type": "application/json",
     }
     # GetNAVSheet can be slow; default 120s read (override with SGGG_DIAMOND_HTTP_TIMEOUT).
-    timeout_sec = int(os.environ.get("SGGG_DIAMOND_HTTP_TIMEOUT", "120"))
+    if timeout_sec is None:
+        timeout_sec = int(os.environ.get("SGGG_DIAMOND_HTTP_TIMEOUT", "120"))
     resp = _get_http_session().post(url, json=payload, headers=headers, timeout=timeout_sec)
     try:
         resp.raise_for_status()
@@ -281,10 +285,11 @@ def fetch_nav_sheet(
     valuation_date: str,
     *,
     auth_key: str,
+    timeout_sec: int | None = None,
 ) -> Any:
     payload = {"FundID": fund_id, "ValuationDate": valuation_date}
     try:
-        return _diamond_post(base_url, "GetNAVSheet/", payload, auth_key)
+        return _diamond_post(base_url, "GetNAVSheet/", payload, auth_key, timeout_sec=timeout_sec)
     except RuntimeError as exc:
         parsed = parse_diamond_nav_unavailable(exc, valuation_date)
         if parsed:

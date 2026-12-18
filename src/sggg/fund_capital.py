@@ -1,4 +1,4 @@
-"""Date-aligned PSC fund capital, distinct from lagged position-level transfers."""
+"""Diamond production capital with same-date PSC transfers and PSC holdings."""
 
 from __future__ import annotations
 
@@ -8,6 +8,8 @@ from datetime import date, timedelta
 from typing import Any
 
 from flask import jsonify, request
+
+from sggg.diamond_capital import shared_close
 
 CAPITAL_BASIS_VERSION = 1
 SOURCE = "psc_hist_group_portfolio_nav"
@@ -27,7 +29,9 @@ def capital_date(value: str) -> str:
     return date.fromisoformat(f"{compact[:4]}-{compact[4:6]}-{compact[6:]}").isoformat()
 
 
-def read_fund_capital(cursor: Any, fund: str, requested_date: str) -> dict[str, Any]:
+def read_fund_capital(
+    cursor: Any, fund: str, requested_date: str, *, diamond: bool = False
+) -> dict[str, Any]:
     if fund not in FUNDS:
         raise ValueError("Unsupported production fund")
     nav_date = capital_date(requested_date)
@@ -41,17 +45,23 @@ def read_fund_capital(cursor: Any, fund: str, requested_date: str) -> dict[str, 
             break
     if len(identities) != 1:
         raise ValueError("PSC fund identity is missing or ambiguous; sizing is blocked")
+    portfolio_id = identities.pop()
     cursor.execute(
         "SELECT NAV,Transfers_In FROM psc_hist_group_portfolio_nav "
         "WHERE Portfolio_ID=? AND date_int=?",
-        (identities.pop(), int(nav_date.replace("-", ""))),
+        (portfolio_id, int(nav_date.replace("-", ""))),
     )
     rows = cursor.fetchall()
-    if len(rows) != 1 or rows[0][0] is None or rows[0][1] is None:
+    if len(rows) != 1 or (not diamond and rows[0][0] is None) or rows[0][1] is None:
         raise ValueError(
             f"Verified fund NAV and transfers are unavailable for {nav_date}"
         )
-    nav, transfers = float(rows[0][0]), float(rows[0][1])
+    evidence = (
+        shared_close(cursor, portfolio_id, fund, nav_date, rows[0][0])
+        if diamond
+        else {"source": SOURCE, "nav_before_flows": float(rows[0][0])}
+    )
+    nav, transfers = evidence["nav_before_flows"], float(rows[0][1])
     after = nav + transfers
     if (
         not all(math.isfinite(value) for value in (nav, transfers, after))
@@ -59,8 +69,8 @@ def read_fund_capital(cursor: Any, fund: str, requested_date: str) -> dict[str, 
     ):
         raise ValueError("PSC post-transfer fund capital is invalid; sizing is blocked")
     return {
-        "basis_version": CAPITAL_BASIS_VERSION,
-        "source": SOURCE,
+        "basis_version": 2 if diamond else CAPITAL_BASIS_VERSION,
+        **evidence,
         "fund": fund,
         "nav_date": nav_date,
         "nav_before_flows": nav,
@@ -69,12 +79,16 @@ def read_fund_capital(cursor: Any, fund: str, requested_date: str) -> dict[str, 
     }
 
 
-def fetch_fund_capital(fund: str, requested_date: str) -> dict[str, Any]:
+def fetch_fund_capital(
+    fund: str, requested_date: str, *, diamond: bool = False
+) -> dict[str, Any]:
     import pyodbc
 
     connection = pyodbc.connect("DSN=PSC_VIEWER", timeout=15)
     try:
-        return read_fund_capital(connection.cursor(), fund, requested_date)
+        return read_fund_capital(
+            connection.cursor(), fund, requested_date, diamond=diamond
+        )
     finally:
         connection.close()
 
@@ -85,9 +99,16 @@ def apply_capital_basis(
     raw_nav = payload.get("fund_nav")
     if (
         payload.get("nav_date") != capital["nav_date"]
-        or raw_nav is None
-        or not math.isfinite(float(raw_nav))
-        or abs(float(raw_nav) - capital["nav_before_flows"]) > 0.01
+        or "capital_basis" in payload
+        or (capital["basis_version"] == 2 and payload.get("fund") != capital["fund"])
+        or (
+            capital["basis_version"] == 1
+            and (
+                raw_nav is None
+                or not math.isfinite(float(raw_nav))
+                or abs(float(raw_nav) - capital["nav_before_flows"]) > 0.01
+            )
+        )
     ):
         raise ValueError("PSC positions and fund capital disagree; sizing is blocked")
     nav = capital["nav_after_flows"]
@@ -272,6 +293,16 @@ def verify_export_capital(
 
 
 def register_fund_capital_routes(app: Any, *, service_key: str) -> None:
+    def requested_capital(fund: str, nav_date: str) -> dict[str, Any]:
+        if request.args.get("capital_version") == "2":
+            token = (
+                request.headers.get("Authorization", "").removeprefix("Bearer ").strip()
+            )
+            if not service_key or not secrets.compare_digest(token, service_key):
+                raise ValueError("Service authorization is required for Diamond sizing")
+            return fetch_fund_capital(fund, nav_date, diamond=True)
+        return fetch_fund_capital(fund, nav_date)
+
     @app.route("/sggg/fund-capital", methods=["GET"])
     def fund_capital():
         token = request.headers.get("Authorization", "").removeprefix("Bearer ").strip()
@@ -282,7 +313,7 @@ def register_fund_capital_routes(app: Any, *, service_key: str) -> None:
         ):
             return jsonify({"error": "Service authorization is required"}), 401
         try:
-            capital = fetch_fund_capital(
+            capital = requested_capital(
                 request.args.get("fund", ""), request.args.get("date", "")
             )
             return jsonify(
@@ -317,7 +348,7 @@ def register_fund_capital_routes(app: Any, *, service_key: str) -> None:
             return response
         try:
             payload = response.get_json()
-            capital = fetch_fund_capital(payload["fund"], payload["nav_date"])
+            capital = requested_capital(payload["fund"], payload["nav_date"])
             response.set_data(app.json.dumps(apply_capital_basis(payload, capital)))
         except Exception:
             app.logger.exception("Production capital verification failed")

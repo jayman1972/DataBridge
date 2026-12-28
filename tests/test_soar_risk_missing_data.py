@@ -190,6 +190,12 @@ class SoarRiskMissingDataTests(unittest.TestCase):
         self.assertTrue(pdf.startswith(b"%PDF-"))
         self.assertIn(b"/Count 3", pdf)
         displayed = " ".join(str(call.args[3]) for call in text.call_args_list)
+        self.assertIn(
+            "EHP confirms that all trades proposed/directed by Goodman Wealth Partners "
+            "were executed, and no trades for the Fund were executed without pre-approval "
+            "from the PM of Goodman Wealth Partners.",
+            displayed,
+        )
         self.assertNotIn("UNIQUE_OPERATOR_WARNING_NOT_FOR_PDF", displayed)
         self.assertNotIn("Missing", displayed)
         self.assertNotIn("None", displayed)

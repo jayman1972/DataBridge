@@ -150,10 +150,10 @@ def _page_one(pdf: canvas.Canvas, report: dict[str, Any]) -> None:
         _text(pdf, 132, top, value)
     _box(pdf, 309, 45, 262, 58)
     confirmation = (
-        "EHP confirms that all trades proposed/directed by Phillips",
-        "Wealth Management were executed, and no trades for the",
-        "Fund were executed without pre-approval from the PM of",
-        "Phillips Wealth Management.",
+        "EHP confirms that all trades proposed/directed by",
+        "Goodman Wealth Partners were executed, and no trades",
+        "for the Fund were executed without pre-approval from the",
+        "PM of Goodman Wealth Partners.",
     )
     for index, line in enumerate(confirmation):
         _text(pdf, 315, 58 + index * 11, line, size=8.6, color=colors.black)
